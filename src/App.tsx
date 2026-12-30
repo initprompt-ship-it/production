@@ -464,6 +464,28 @@ function App() {
     setContentError(null);
   };
 
+  const updateStory = (story: Story) => {
+    if (localDemoMode) {
+      const localPosts = readLocalPosts().map((post) => (post.id === story.id ? story : post));
+      window.localStorage.setItem(LOCAL_POSTS_KEY, JSON.stringify(localPosts));
+    }
+    setAllStories((current) =>
+      current.map((existing) => (existing.id === story.id ? story : existing)),
+    );
+    setContentError(null);
+  };
+
+  const deleteStory = (id: string) => {
+    if (localDemoMode) {
+      const localPosts = readLocalPosts().filter((post) => post.id !== id);
+      window.localStorage.setItem(LOCAL_POSTS_KEY, JSON.stringify(localPosts));
+    }
+    setAllStories((current) => current.filter((story) => story.id !== id));
+    setSavedIds((current) => current.filter((savedId) => savedId !== id));
+    setSelectedStory((current) => (current?.id === id ? null : current));
+    setContentError(null);
+  };
+
   return (
     <div id="top" className="site-shell">
       <header className="topbar">
@@ -510,7 +532,14 @@ function App() {
 
       <main>
         {isAdmin && user && activeTab === "studio" ? (
-          <StudioPanel authorId={user.id} localMode={localDemoMode} onPublished={publishStory} />
+          <StudioPanel
+            authorId={user.id}
+            localMode={localDemoMode}
+            stories={allStories.filter((story) => typeof story.id === "string")}
+            onPublished={publishStory}
+            onUpdated={updateStory}
+            onDeleted={deleteStory}
+          />
         ) : (
           <>
         <section className="hero">
