@@ -25,3 +25,5 @@ Local posts are saved in that browser's local storage and are not shared. This l
 4. Sign in using the publisher email and password registered in Supabase Auth. Only sessions whose signed JWT contains the admin app-metadata role see Studio. New posts are published immediately and are publicly readable; row-level security restricts inserts to admins.
 
 Only the project URL and public anon/publishable key belong in `VITE_*` browser variables. Never put a Supabase service-role key in `VITE_*` variables or client code. The seeded cards are local sample content; posts created in Studio are stored in Supabase.
+
+For production, configure `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (or `VITE_SUPABASE_ANON_KEY`) in the hosting provider's build environment and rebuild the app. Serve the generated `dist` directory; do not expose the Vite development server publicly. Without these variables the publisher sign-in is disabled and posts cannot be published.

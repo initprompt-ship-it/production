@@ -242,7 +242,8 @@ function Logo({ small = false }: { small?: boolean }) {
 }
 
 function App() {
-  const localDemoMode = import.meta.env.DEV && !supabase;
+  const isLocalHost = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+  const localDemoMode = import.meta.env.DEV && !supabase && isLocalHost;
   const [allStories, setAllStories] = useState<Story[]>(seedStories);
   const [activeTheme, setActiveTheme] = useState<Theme | "All themes">("All themes");
   const [activeFilter, setActiveFilter] = useState<Filter>("Everything");
@@ -252,7 +253,7 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"home" | "studio">("home");
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
-  const [authEmail, setAuthEmail] = useState("initprompt@gmail.com");
+  const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
@@ -765,7 +766,7 @@ function App() {
               </p>
             ) : !supabase ? (
               <p className="studio-message studio-error" role="status">
-                Add your Supabase URL and publishable key to .env.local to enable publisher sign-in.
+                Supabase is not configured for this deployment. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in the deployment build environment.
               </p>
             ) : null}
             {authError && <p className="studio-message studio-error" role="alert">{authError}</p>}
