@@ -6,6 +6,6 @@ import { localAdminAuth } from "./local-auth.ts";
 export default defineConfig({
   plugins: [localAdminAuth(), react(), tailwindcss()],
   server: {
-    allowedHosts: ["initprompt.com"],
+    allowedHosts: ["initprompt.com", "www.initprompt.com"],
   },
 });
