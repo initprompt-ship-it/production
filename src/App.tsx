@@ -15,12 +15,21 @@ import {
   Play,
   Search,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
   TrendingUp,
   UsersRound,
   X,
 } from "lucide-react";
 import { StudioPanel } from "./components/StudioPanel";
-import { supabase, type InitPromptPost } from "./lib/supabase";
+import { FormattedArticle } from "./components/ArticleContent";
+import {
+  supabase,
+  thumbnailBucket,
+  type InitPromptPost,
+  type ReactionCount,
+  type ReactionType,
+} from "./lib/supabase";
 
 type Theme = "AI & Technology" | "Leadership" | "Career Growth" | "Workplace Insights";
 type Format = "Video" | "Article";
@@ -36,6 +45,8 @@ type Story = {
   tag: string;
   body: string;
   videoUrl?: string;
+  thumbnailUrl?: string;
+  thumbnailPath?: string;
 };
 type AuthUser = {
   id: string;
@@ -164,6 +175,8 @@ const featured = seedStories[0]!;
 const filters = ["Everything", "Videos", "Articles"] as const;
 type Filter = (typeof filters)[number];
 const LOCAL_POSTS_KEY = "initprompt.local-posts";
+const LOCAL_REACTIONS_KEY = "initprompt.local-reactions";
+type ReactionCounts = Omit<ReactionCount, "story_id">;
 
 const isTheme = (value: string): value is Theme =>
   value === "AI & Technology" ||
@@ -200,6 +213,14 @@ function postToStory(post: InitPromptPost): Story {
     tag: post.tag,
     body: post.body,
     ...(post.video_url ? { videoUrl: post.video_url } : {}),
+    ...(post.thumbnail_path && supabase
+      ? {
+          thumbnailPath: post.thumbnail_path,
+          thumbnailUrl: supabase.storage
+            .from(thumbnailBucket)
+            .getPublicUrl(post.thumbnail_path).data.publicUrl,
+        }
+      : {}),
   };
 }
 
@@ -219,7 +240,9 @@ function isLocalStory(value: unknown): value is Story {
     typeof story.art === "string" &&
     typeof story.tag === "string" &&
     typeof story.body === "string" &&
-    (story.videoUrl === undefined || typeof story.videoUrl === "string")
+    (story.videoUrl === undefined || typeof story.videoUrl === "string") &&
+    (story.thumbnailUrl === undefined || typeof story.thumbnailUrl === "string") &&
+    (story.thumbnailPath === undefined || typeof story.thumbnailPath === "string")
   );
 }
 
@@ -231,6 +254,62 @@ function readLocalPosts(): Story[] {
     throw new Error("Saved local posts are invalid. Clear this site's local storage and try again.");
   }
   return parsed;
+}
+
+function readLocalReactions(): Record<string, ReactionType> {
+  const raw = window.localStorage.getItem(LOCAL_REACTIONS_KEY);
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("Saved local reactions are invalid.");
+  }
+  const reactions: Record<string, ReactionType> = {};
+  for (const [storyId, reaction] of Object.entries(parsed)) {
+    if (reaction !== "like" && reaction !== "dislike") {
+      throw new Error("Saved local reactions are invalid.");
+    }
+    reactions[storyId] = reaction;
+  }
+  return reactions;
+}
+
+function ReactionBar({
+  storyId,
+  counts,
+  disabled,
+  onReaction,
+  className = "",
+}: {
+  storyId: number | string;
+  counts: ReactionCounts;
+  disabled: boolean;
+  onReaction: (storyId: number | string, reaction: ReactionType) => void;
+  className?: string;
+}) {
+  return (
+    <div className={`reaction-bar ${className}`} role="group" aria-label="Rate this story">
+      <button
+        type="button"
+        className={counts.user_reaction === "like" ? "reaction-button reaction-active" : "reaction-button"}
+        aria-label={`Like, ${counts.likes} likes`}
+        aria-pressed={counts.user_reaction === "like"}
+        disabled={disabled}
+        onClick={() => onReaction(storyId, "like")}
+      >
+        <ThumbsUp size={14} /> <span>{counts.likes}</span>
+      </button>
+      <button
+        type="button"
+        className={counts.user_reaction === "dislike" ? "reaction-button reaction-active reaction-negative" : "reaction-button reaction-negative"}
+        aria-label={`Dislike, ${counts.dislikes} dislikes`}
+        aria-pressed={counts.user_reaction === "dislike"}
+        disabled={disabled}
+        onClick={() => onReaction(storyId, "dislike")}
+      >
+        <ThumbsDown size={14} /> <span>{counts.dislikes}</span>
+      </button>
+    </div>
+  );
 }
 
 function Logo({ small = false }: { small?: boolean }) {
@@ -260,6 +339,10 @@ function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(Boolean(supabase || localDemoMode));
   const [contentError, setContentError] = useState<string | null>(null);
+  const [reactionVisitorId, setReactionVisitorId] = useState<string | null>(null);
+  const [reactionCounts, setReactionCounts] = useState<Record<string, ReactionCounts>>({});
+  const [reactionBusy, setReactionBusy] = useState<string[]>([]);
+  const [reactionError, setReactionError] = useState<string | null>(null);
   const isAdmin = user?.app_metadata.role === "admin";
 
   useEffect(() => {
@@ -344,6 +427,78 @@ function App() {
   }, [localDemoMode]);
 
   useEffect(() => {
+    try {
+      let visitorId = window.localStorage.getItem("initprompt.reaction-visitor");
+      if (!visitorId) {
+        visitorId = crypto.randomUUID();
+        window.localStorage.setItem("initprompt.reaction-visitor", visitorId);
+      }
+      setReactionVisitorId(visitorId);
+    } catch (error) {
+      setReactionError(
+        error instanceof Error
+          ? `Reactions could not be initialized: ${error.message}`
+          : "Reactions could not be initialized.",
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!reactionVisitorId) return;
+    let active = true;
+    const storyIds = [...new Set(allStories.map((story) => String(story.id)))];
+    const loadReactionCounts = async () => {
+      try {
+        const countsById: Record<string, ReactionCounts> = {};
+        for (const storyId of storyIds) {
+          countsById[storyId] = { likes: 0, dislikes: 0, user_reaction: null };
+        }
+        if (supabase) {
+          for (let offset = 0; offset < storyIds.length; offset += 100) {
+            const { data, error } = await supabase.rpc("get_initprompt_reaction_counts", {
+              p_story_ids: storyIds.slice(offset, offset + 100),
+              p_visitor_id: reactionVisitorId,
+            });
+            if (error) throw new Error(error.message);
+            for (const row of data) {
+              countsById[row.story_id] = {
+                likes: Number(row.likes),
+                dislikes: Number(row.dislikes),
+                user_reaction: row.user_reaction,
+              };
+            }
+          }
+        } else {
+          const localReactions = readLocalReactions();
+          for (const [storyId, reaction] of Object.entries(localReactions)) {
+            if (countsById[storyId]) {
+              countsById[storyId] = {
+                likes: reaction === "like" ? 1 : 0,
+                dislikes: reaction === "dislike" ? 1 : 0,
+                user_reaction: reaction,
+              };
+            }
+          }
+        }
+        if (active) {
+          setReactionCounts(countsById);
+          setReactionError(null);
+        }
+      } catch (error) {
+        if (active) {
+          setReactionError(
+            error instanceof Error ? `Reactions could not be loaded: ${error.message}` : "Reactions could not be loaded.",
+          );
+        }
+      }
+    };
+    void loadReactionCounts();
+    return () => {
+      active = false;
+    };
+  }, [allStories, reactionVisitorId]);
+
+  useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setSelectedStory(null);
@@ -381,6 +536,47 @@ function App() {
     setSavedIds((current) =>
       current.includes(id) ? current.filter((savedId) => savedId !== id) : [...current, id],
     );
+  };
+
+  const handleReaction = async (id: number | string, reaction: ReactionType) => {
+    const storyId = String(id);
+    if (reactionBusy.includes(storyId) || !reactionVisitorId) return;
+    setReactionBusy((current) => [...current, storyId]);
+    setReactionError(null);
+    try {
+      const currentReaction = reactionCounts[storyId]?.user_reaction ?? null;
+      if (supabase) {
+        const { data, error } = await supabase.rpc("set_initprompt_story_reaction", {
+          p_story_id: storyId,
+          p_visitor_id: reactionVisitorId,
+          p_reaction: currentReaction === reaction ? "clear" : reaction,
+        });
+        if (error) throw new Error(error.message);
+        const result = data[0];
+        if (!result) throw new Error("The updated reaction count was not returned.");
+        setReactionCounts((current) => ({ ...current, [storyId]: result }));
+      } else {
+        const localReactions = readLocalReactions();
+        if (localReactions[storyId] === reaction) delete localReactions[storyId];
+        else localReactions[storyId] = reaction;
+        window.localStorage.setItem(LOCAL_REACTIONS_KEY, JSON.stringify(localReactions));
+        const newReaction = localReactions[storyId] ?? null;
+        setReactionCounts((current) => ({
+          ...current,
+          [storyId]: {
+            likes: newReaction === "like" ? 1 : 0,
+            dislikes: newReaction === "dislike" ? 1 : 0,
+            user_reaction: newReaction,
+          },
+        }));
+      }
+    } catch (error) {
+      setReactionError(
+        error instanceof Error ? `Your reaction could not be saved: ${error.message}` : "Your reaction could not be saved.",
+      );
+    } finally {
+      setReactionBusy((current) => current.filter((busyId) => busyId !== storyId));
+    }
   };
 
   const setTheme = (theme: Theme | "All themes") => {
@@ -674,10 +870,11 @@ function App() {
                 <article className="story-card" key={story.id}>
                   <button
                     type="button"
-                    className={`story-art ${story.art}`}
+                    className={`story-art ${story.art}${story.thumbnailUrl ? " has-thumbnail" : ""}`}
                     onClick={() => setSelectedStory(story)}
                     aria-label={`${story.format === "Video" ? "Watch" : "Read"} ${story.title}`}
                   >
+                    {story.thumbnailUrl && <img className="story-thumbnail" src={story.thumbnailUrl} alt="" />}
                     <span className="art-label">{story.tag}</span>
                     <span className="art-decoration" aria-hidden="true"><i /><i /><i /></span>
                     <span className="art-bottom">
@@ -703,11 +900,19 @@ function App() {
                         {savedIds.includes(story.id) ? <Check size={15} /> : <Bookmark size={15} />}
                       </button>
                     </div>
+                    <ReactionBar
+                      storyId={story.id}
+                      counts={reactionCounts[String(story.id)] ?? { likes: 0, dislikes: 0, user_reaction: null }}
+                      disabled={!reactionVisitorId || reactionBusy.includes(String(story.id))}
+                      onReaction={(storyId, reaction) => { void handleReaction(storyId, reaction); }}
+                      className="reaction-bar-card"
+                    />
                   </div>
                 </article>
               ))}
             </div>
             {contentError && <p className="studio-message studio-error" role="alert">{contentError}</p>}
+            {reactionError && <p className="studio-message studio-error" role="alert">{reactionError}</p>}
             {filteredStories.length === 0 && (
               <div className="empty-state">
                 <Search size={23} />
@@ -760,7 +965,8 @@ function App() {
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedStory(null); }}>
           <section className="story-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
             <button type="button" className="modal-close" onClick={() => setSelectedStory(null)} aria-label="Close story"><X size={19} /></button>
-            <div className={`modal-art ${selectedStory.art}`}>
+            <div className={`modal-art ${selectedStory.art}${selectedStory.thumbnailUrl ? " has-thumbnail" : ""}`}>
+              {selectedStory.thumbnailUrl && <img className="story-thumbnail" src={selectedStory.thumbnailUrl} alt="" />}
               <span className="art-label">{selectedStory.tag}</span>
               <span className="modal-symbol">{selectedStory.format === "Video" ? <Play size={25} fill="currentColor" /> : <FileText size={24} />}</span>
               <span className="art-duration"><Clock3 size={13} /> {selectedStory.length}</span>
@@ -770,12 +976,22 @@ function App() {
               <h2 id="modal-title">{selectedStory.title}</h2>
               <p className="modal-excerpt">{selectedStory.excerpt}</p>
               <div className="modal-rule" />
-              <p className="modal-text">{selectedStory.body}</p>
+              {selectedStory.format === "Article"
+                ? <FormattedArticle text={selectedStory.body} />
+                : <p className="modal-text">{selectedStory.body}</p>}
               {selectedStory.format === "Video" && selectedStory.videoUrl && (
                 <a className="button button-primary modal-video-link" href={selectedStory.videoUrl} target="_blank" rel="noreferrer">
                   Watch video <ArrowUpRight size={15} />
                 </a>
               )}
+              {reactionError && <p className="studio-message studio-error" role="alert">{reactionError}</p>}
+              <ReactionBar
+                storyId={selectedStory.id}
+                counts={reactionCounts[String(selectedStory.id)] ?? { likes: 0, dislikes: 0, user_reaction: null }}
+                disabled={!reactionVisitorId || reactionBusy.includes(String(selectedStory.id))}
+                onReaction={(storyId, reaction) => { void handleReaction(storyId, reaction); }}
+                className="reaction-bar-modal"
+              />
               <div className="modal-byline"><span>InitPrompt editorial<span className="byline-date">{selectedStory.date}</span></span></div>
             </div>
           </section>

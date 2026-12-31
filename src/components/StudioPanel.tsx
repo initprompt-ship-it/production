@@ -1,7 +1,8 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { ArrowRight, Check, FileText, Pencil, Play, Send, Trash2, X } from "lucide-react";
+import { ArticleBodyEditor } from "./ArticleContent";
 import { themes, type Story } from "../lib/stories";
-import { supabase, type InitPromptPost } from "../lib/supabase";
+import { supabase, thumbnailBucket, type InitPromptPost } from "../lib/supabase";
 
 type StudioPanelProps = {
   authorId: string;
@@ -34,7 +35,27 @@ function postToStory(post: InitPromptPost): Story {
     tag: post.tag,
     body: post.body,
     ...(post.video_url ? { videoUrl: post.video_url } : {}),
+    ...(post.thumbnail_path && supabase
+      ? {
+          thumbnailPath: post.thumbnail_path,
+          thumbnailUrl: supabase.storage
+            .from(thumbnailBucket)
+            .getPublicUrl(post.thumbnail_path).data.publicUrl,
+        }
+      : {}),
   };
+}
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") resolve(reader.result);
+      else reject(new Error("The thumbnail could not be read."));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("The thumbnail could not be read."));
+    reader.readAsDataURL(file);
+  });
 }
 
 export function StudioPanel({
@@ -53,10 +74,25 @@ export function StudioPanel({
   const [tag, setTag] = useState("");
   const [body, setBody] = useState("");
   const [videoUrl, setVideoUrl] = useState("");
+  const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(null);
+  const [thumbnailFile, setThumbnailFile] = useState<File | null>(null);
+  const [removeThumbnail, setRemoveThumbnail] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [published, setPublished] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const thumbnailInput = useRef<HTMLInputElement>(null);
+  const [thumbnailPreviewUrl, setThumbnailPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!thumbnailFile) {
+      setThumbnailPreviewUrl(null);
+      return;
+    }
+    const previewUrl = URL.createObjectURL(thumbnailFile);
+    setThumbnailPreviewUrl(previewUrl);
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [thumbnailFile]);
 
   const resetForm = () => {
     setEditingId(null);
@@ -68,6 +104,10 @@ export function StudioPanel({
     setTag("");
     setBody("");
     setVideoUrl("");
+    setThumbnailUrl(null);
+    setThumbnailFile(null);
+    setRemoveThumbnail(false);
+    if (thumbnailInput.current) thumbnailInput.current.value = "";
     setError(null);
     setPublished(false);
   };
@@ -82,9 +122,42 @@ export function StudioPanel({
     setTag(story.tag);
     setBody(story.body);
     setVideoUrl(story.videoUrl ?? "");
+    setThumbnailUrl(story.thumbnailUrl ?? null);
+    setThumbnailFile(null);
+    setRemoveThumbnail(false);
+    if (thumbnailInput.current) thumbnailInput.current.value = "";
     setError(null);
     setPublished(false);
     document.getElementById("studio-title")?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  const selectThumbnail = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    if (!file) return;
+    const acceptedTypes = ["image/jpeg", "image/png", "image/webp"];
+    const maxSize = localMode ? 1024 * 1024 : 5 * 1024 * 1024;
+    if (!acceptedTypes.includes(file.type)) {
+      setError("Choose a JPG, PNG, or WebP image.");
+      event.currentTarget.value = "";
+      return;
+    }
+    if (file.size > maxSize) {
+      setError(localMode
+        ? "Local preview thumbnails must be 1 MB or smaller."
+        : "Thumbnails must be 5 MB or smaller.");
+      event.currentTarget.value = "";
+      return;
+    }
+    setThumbnailFile(file);
+    setRemoveThumbnail(false);
+    setError(null);
+  };
+
+  const clearThumbnail = () => {
+    setThumbnailFile(null);
+    setThumbnailUrl(null);
+    setRemoveThumbnail(true);
+    if (thumbnailInput.current) thumbnailInput.current.value = "";
   };
 
   const savePost = async (event: FormEvent<HTMLFormElement>) => {
@@ -103,6 +176,11 @@ export function StudioPanel({
         if (editingId && !existingStory) {
           throw new Error("This post is no longer available. Refresh the page and try again.");
         }
+        const savedThumbnailUrl = thumbnailFile
+          ? await fileToDataUrl(thumbnailFile)
+          : removeThumbnail
+            ? undefined
+            : thumbnailUrl ?? undefined;
         const story: Story = {
           id: existingStory?.id ?? crypto.randomUUID(),
           title: title.trim(),
@@ -119,9 +197,13 @@ export function StudioPanel({
           tag: tag.trim(),
           body: body.trim(),
           ...(format === "Video" && videoUrl.trim() ? { videoUrl: videoUrl.trim() } : {}),
+          ...(savedThumbnailUrl ? { thumbnailUrl: savedThumbnailUrl } : {}),
         };
         if (editingId) onUpdated(story);
         else onPublished(story);
+        setThumbnailUrl(savedThumbnailUrl ?? null);
+        setThumbnailFile(null);
+        setRemoveThumbnail(false);
       } catch (saveError) {
         setError(
           saveError instanceof Error
@@ -142,7 +224,29 @@ export function StudioPanel({
       setError("Supabase is not configured.");
       return;
     }
+    let uploadedPath: string | null = null;
     try {
+      const editingStory = editingId
+        ? stories.find((story) => String(story.id) === editingId)
+        : undefined;
+      if (editingId && !editingStory) {
+        throw new Error("This post is no longer available. Refresh the page and try again.");
+      }
+      const postId = editingId ?? crypto.randomUUID();
+      let finalThumbnailPath = removeThumbnail ? null : editingStory?.thumbnailPath ?? null;
+      if (thumbnailFile) {
+        const path = `${postId}/${crypto.randomUUID()}`;
+        const { error: uploadError } = await supabase.storage
+          .from(thumbnailBucket)
+          .upload(path, thumbnailFile, {
+            cacheControl: "3600",
+            contentType: thumbnailFile.type,
+            upsert: false,
+          });
+        if (uploadError) throw new Error(`Could not upload this thumbnail: ${uploadError.message}`);
+        uploadedPath = path;
+        finalThumbnailPath = path;
+      }
       const values = {
         title: title.trim(),
         excerpt: excerpt.trim(),
@@ -152,6 +256,7 @@ export function StudioPanel({
         duration_minutes: Number(duration),
         tag: tag.trim(),
         video_url: format === "Video" && videoUrl.trim() ? videoUrl.trim() : null,
+        thumbnail_path: finalThumbnailPath,
       };
       if (editingId) {
         const { data, error: updateError } = await supabase
@@ -161,21 +266,50 @@ export function StudioPanel({
           .select()
           .single();
         if (updateError) throw new Error(`Could not update this post: ${updateError.message}`);
-        onUpdated(postToStory(data));
+        const updatedStory = postToStory(data);
+        onUpdated(updatedStory);
+        setThumbnailUrl(updatedStory.thumbnailUrl ?? null);
+        setThumbnailFile(null);
+        setRemoveThumbnail(false);
         setPublished(true);
+        if (
+          editingStory?.thumbnailPath &&
+          (removeThumbnail || uploadedPath) &&
+          editingStory.thumbnailPath !== finalThumbnailPath
+        ) {
+          const { error: cleanupError } = await supabase.storage
+            .from(thumbnailBucket)
+            .remove([editingStory.thumbnailPath]);
+          if (cleanupError) {
+            setError(`Post saved, but its previous thumbnail could not be removed: ${cleanupError.message}`);
+          }
+        }
       } else {
         const { data, error: publishError } = await supabase
           .from("initprompt_posts")
-          .insert({ ...values, author_id: authorId })
+          .insert({ ...values, id: postId, author_id: authorId })
           .select()
           .single();
         if (publishError) throw new Error(`Could not publish this post: ${publishError.message}`);
-        onPublished(postToStory(data));
+        const newStory = postToStory(data);
+        onPublished(newStory);
+        setThumbnailUrl(newStory.thumbnailUrl ?? null);
+        setThumbnailFile(null);
+        setRemoveThumbnail(false);
         resetForm();
         setPublished(true);
       }
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "Could not save this post.");
+      let message = saveError instanceof Error ? saveError.message : "Could not save this post.";
+      if (uploadedPath) {
+        const { error: cleanupError } = await supabase.storage
+          .from(thumbnailBucket)
+          .remove([uploadedPath]);
+        if (cleanupError) {
+          message += ` Thumbnail cleanup failed: ${cleanupError.message}`;
+        }
+      }
+      setError(message);
     } finally {
       setSaving(false);
     }
@@ -197,6 +331,14 @@ export function StudioPanel({
       }
       onDeleted(id);
       if (editingId === id) resetForm();
+      if (!localMode && story.thumbnailPath && supabase) {
+        const { error: cleanupError } = await supabase.storage
+          .from(thumbnailBucket)
+          .remove([story.thumbnailPath]);
+        if (cleanupError) {
+          throw new Error(`Post deleted, but its thumbnail could not be removed: ${cleanupError.message}`);
+        }
+      }
     } catch (deleteError) {
       setError(deleteError instanceof Error ? deleteError.message : "Could not delete this post.");
     } finally {
@@ -268,14 +410,38 @@ export function StudioPanel({
 
         {format === "Video" && (
           <label className="studio-field">
-            <span>Video link <small>Optional</small></span>
-            <input type="url" maxLength={500} value={videoUrl} onChange={(event) => setVideoUrl(event.target.value)} placeholder="https://…" />
+            <span>YouTube or Facebook link <small>Optional</small></span>
+            <input type="url" maxLength={500} value={videoUrl} onChange={(event) => setVideoUrl(event.target.value)} placeholder="https://www.youtube.com/… or facebook.com/…" />
           </label>
         )}
 
+        <div className="studio-field">
+          <label htmlFor="post-thumbnail">Thumbnail image <small>Optional · JPG, PNG, WebP</small></label>
+          <input
+            ref={thumbnailInput}
+            id="post-thumbnail"
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            onChange={selectThumbnail}
+          />
+          <small>{localMode ? "Local preview: up to 1 MB. Supabase uploads: up to 5 MB." : "Up to 5 MB. This image appears on the post card."}</small>
+          {(thumbnailPreviewUrl || thumbnailUrl) && !removeThumbnail && (
+            <div className="studio-thumbnail-preview">
+              <img src={thumbnailPreviewUrl ?? thumbnailUrl ?? ""} alt="Selected post thumbnail preview" />
+              <button type="button" className="studio-manage-button studio-delete-button" onClick={clearThumbnail} disabled={saving}>
+                <Trash2 size={14} /> Remove thumbnail
+              </button>
+            </div>
+          )}
+        </div>
+
         <label className="studio-field">
           <span>{format === "Video" ? "Video notes / transcript" : "Article content"}</span>
-          <textarea required minLength={10} rows={8} value={body} onChange={(event) => setBody(event.target.value)} placeholder={format === "Video" ? "Add a transcript or a short summary to accompany the video." : "Write the article content here."} />
+          {format === "Article" ? (
+            <ArticleBodyEditor value={body} onChange={setBody} />
+          ) : (
+            <textarea required minLength={10} rows={8} value={body} onChange={(event) => setBody(event.target.value)} placeholder="Add a transcript or a short summary to accompany the video." />
+          )}
         </label>
 
         {error && <p className="studio-message studio-error" role="alert">{error}</p>}

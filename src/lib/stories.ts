@@ -14,6 +14,8 @@ export type Story = {
   tag: string;
   body: string;
   videoUrl?: string;
+  thumbnailUrl?: string;
+  thumbnailPath?: string;
 };
 
 export const themes: {
